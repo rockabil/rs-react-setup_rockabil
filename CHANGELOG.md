@@ -194,3 +194,171 @@
 - **Обоснование:** правило `react/jsx-no-useless-fragment` — фрагмент вокруг одного
   ребёнка не нужен (лишний узел в React-дереве, шум в коде). Ранее эти предупреждения
   уже всплывали (см. лог pre-commit), теперь закрыты.
+
+## D26. Модель корзины и слайс (cartSlice)
+
+- **Решение:** состояние корзины — `CartState = { items: CartItem[] }`, где
+  `CartItem = { product: Product; quantity: number }` (`types/cart.types.ts`).
+  Слайс `cartSlice` с тремя редьюсерами:
+  - `addItem(product)` — если товар уже в корзине, увеличивает `quantity` на 1;
+    иначе добавляет с `quantity: 1`; перед изменением проверяет `validateQuantity`
+    по `product.stock` (при превышении — no-op);
+  - `removeItem(id)` — фильтрует `items` по `product.id`;
+  - `updateQuantity({ id, quantity })` — обновляет `quantity`, если
+    `validateQuantity(quantity, stock)` истинно (иначе no-op).
+- **Обоснование:** Redux Toolkit (`createSlice`) — согласно D11; проверка `stock`
+  централизована через `validateQuantity` из `cart-utils`, чтобы UI и слайс
+  не расходились в правилах. `product.id` — ключ позиции (один товар — одна строка,
+  количество накапливается).
+- **Следствие:** уменьшение до 0 не удаляет автоматически — `removeItem` вызывается
+  из UI отдельно (см. D29, `handleDecrement`).
+
+## D27. Утилиты корзины и расчёт доставки (cart-utils)
+
+- **Решение:** чистые функции:
+  - `calculateTotalPrice(item)` — `price * quantity` (в копейках);
+  - `getIncreasedQuantity` / `getDecreasedQuantity` — ±1;
+  - `calculateTotalQuantity(items)` — сумма `quantity` (для бейджа в шапке);
+  - `validateQuantity(q, stock)` — целое, `> 0`, `<= stock`;
+  - `canIncreaseQuantity(item)` — можно ли ещё +1 (по `stock`);
+  - `formatPrice(cents)` — `(cents / 100).toFixed(2) + ' BYN'`;
+  - `calculateCartSubtotal(items)` — сумма `calculateTotalPrice`;
+  - `calculateDeliveryCosts(items, subtotal)` — `0`, если корзина пуста или
+    `subtotal >= FREE_DELIVERY_FROM`, иначе `DELIVERY_COST`;
+  - `calculateOrderTotal(items): OrderTotal` — `{ subtotal, delivery, total }`,
+    где `total = subtotal + delivery`.
+- **Обоснование:** цены хранятся **в копейках** (целые), `formatPrice` делит на 100 —
+  избегаем ошибок плавающей точки в накоплении сумм. Доставка — отдельная функция,
+  чтобы правило «бесплатно от N» жило в одном месте.
+- **Константы:** `FREE_DELIVERY_FROM`, `DELIVERY_COST`, `CART_STORAGE_KEY` добавлены
+  в `constants.ts`.
+
+## D28. CartItemRow — строка позиции корзины
+
+- **Решение:** `CartItemRow` (`CartItemRow.tsx` + `CartItemRow.css`) — презентационный
+  компонент без Redux: получает `item` и колбэки `onIncrement` / `onDecrement` / `onRemove`
+  (`CartItemRowProps`). Разметка: изображение (`images[0] ?? ''`), название, цена,
+  блок количества (`-` / значение / `+`), сумма позиции, кнопка «Удалить».
+  `+` блокируется через `disabled={!canIncreaseQuantity(item)}`.
+- **Обоснование:** разделение «глупый UI-компонент» vs «контейнер `Cart`» — логика
+  dispatch'ей остаётся в `Cart`, строка переиспользуема и проста в тестировании.
+  Блокировка `+` — визуальная обратная связь по `stock`.
+
+## D29. Cart — страница корзины
+
+- **Решение:** `Cart` (`Cart.tsx` + `Cart.css`) — контейнер: `useSelector(state.cart.items)`,
+  `useDispatch`, `useNavigate`. Действия:
+  - `handleIncrement` → `updateQuantity({ id, quantity: getIncreasedQuantity(item) })`;
+  - `handleDecrement` → если `quantity - 1 > 0` — `updateQuantity`, иначе `removeItem`;
+  - `handleRemove` → `removeItem`;
+  - `handleContinueShopping` → `navigate(ROUTES.CATALOG)`.
+    При пустой корзине — заголовок «Корзина пуста», список/промо/кнопка «Оформить заказ»
+    скрыты; «Итого» показывается всегда (`calculateOrderTotal`).
+    Заголовок при непустой корзине — «Сумма корзины: <subtotal>».
+- **Обоснование:** `updateQuantity` с `quantity = 0` недопустим (`validateQuantity`),
+  поэтому уменьшение до нуля трактуется как удаление — явно, в `handleDecrement`.
+  Доставка и итог считаются из `calculateOrderTotal` (единый расчёт).
+- **Адаптив:** `Cart.css` — брейкпоинт `max-width: 799px` (согласовано с `Header.css` / D14).
+
+## D30. Персистентность корзины — подключена (обновлено)
+
+- **Решение:** `cart-storage.ts` (`loadCart` / `saveCart`, ключ `CART_STORAGE_KEY`)
+  подключён в `store.ts`:
+  - **Загрузка:** `configureStore({ reducer: { cart: cartReducer }, preloadedState:
+{ cart: { items: loadCart() } } })` — корзина восстанавливается из `localStorage`
+    при создании store.
+  - **Сохранение:** `store.subscribe(...)` — при каждом действии сравнивает ссылку
+    `store.getState().cart.items` с `savedItems` (переменная модуля). Если ссылка не
+    изменилась — выходит (действие не касалось корзины); если изменилась — обновляет
+    `savedItems` и вызывает `saveCart(items)`.
+- **Обоснование:** Redux Toolkit использует Immer — `state.cart.items` получает новую
+  ссылку только при фактическом изменении массива (add/remove/update), поэтому проверка
+  `items === savedItems` отсекает лишние записи в `localStorage` (действия других
+  слайсов не триггерят сохранение). `preloadedState` — штатный способ гидратации store.
+- **Устойчивость:** `loadCart` обёрнут в `try/catch` и проверяет `Array.isArray`
+  (битый JSON / не-массив → `[]`); `saveCart` — `try/catch` (например, quota exceeded
+  молча игнорируется).
+- **Следствие:** `cart-storage.ts` больше не «мёртвый код»; корзина переживает
+  перезагрузку страницы.
+
+## D34. catalog-utils — фильтрация и сортировка
+
+- **Решение:** `catalog-utils.ts` — чистые функции:
+  - `FilterParams = { query: string; category: Category | 'all'; minPrice: string; maxPrice: string }`;
+  - `SortOrder = 'default' | 'asc' | 'desc'`;
+  - `filterProducts(products, filters)` — фильтр по подстроке в `name` (case-insensitive, `query.trim()`),
+    по категории (`'all'` — без фильтра), по цене (`minPrice`/`maxPrice` — строки в **BYN**,
+    внутри умножаются на 100 → копейки, сравниваются с `product.price`);
+  - `sortProducts(products, order)` — `default` возвращает копию без сортировки,
+    `asc`/`desc` сортируют по `price` (не мутируют исходный массив — `[...products].sort`).
+- **Обоснование:** фильтр/сортировка вынесены из компонента — чистые функции легко тестировать
+  (см. D38) и переиспользовать. Цены в `Product` — **в копейках** (согласно D27), а пользователь
+  вводит в BYN — умножение на 100 внутри фильтра приводит к одной единице измерения.
+  `minPrice`/`maxPrice` — строки, т.к. приходят из `<input>` (пустая строка = «не задано»);
+  `Number(...)` + `trim() !== ''` различает «пусто» и «0».
+- **Крайний случай:** нечисловой ввод в `minPrice`/`maxPrice` даст `NaN` → сравнение
+  `price >= NaN` всегда `false` → товары отфильтруются в 0. На практике `type="number"`
+  ограничивает ввод, но это стоит держать в голове.
+
+## D35. CatalogFilters — UI фильтров
+
+- **Решение:** `CatalogFilters` (`catalogFilters.tsx` + `catalogFilters.css`) — презентационный
+  компонент без Redux/локального состояния: получает `filters`, `sortOrder` и колбэки
+  `onFilterChange` / `onSortChange` / `onReset`. Поля: текстовый поиск (`query`), селект
+  категории (`all` + `CATEGORIES`), группа «цена от — до» (`minPrice`/`maxPrice`, `type="number"`),
+  селект сортировки (`default`/`asc`/`desc`), кнопка «Сбросить».
+- **Обоснование:** «глупый» UI — состояние и обработка в `ProductList` (D37); компонент
+  переиспользуем и не связан с источником данных. `onFilterChange({ ...filters, field: value })` —
+  каждый контрол обновляет только своё поле, не теряя остальные.
+- **Адаптив:** `max-width: 799px` — колонка, поля на всю ширину (согласовано с D14 / `Header.css`).
+
+## D36. ProductCard — карточка товара
+
+- **Решение:** `ProductCard` (`ProductCard.tsx` + `ProductCard.css`) — карточка товара:
+  изображение (`images[0]`, иначе плейсхолдер «Нет фото»), название, строки
+  «Артикул / Производитель / Оригинальный номер / Категория / Количество» (`productDetails`),
+  цена (`formatPrice`, «Цена с НДС»), кнопка «В корзину».
+  Кнопка: `dispatch(addItem(product))`; текст и `disabled` зависят от состояния корзины:
+  `stock === 0` → «Нет в наличии» (disabled); `quantityInCart >= stock` → «В корзине N шт.» (disabled);
+  `quantityInCart > 0` → «В корзине N шт.» (активна); иначе — «В корзину».
+- **Обоснование:** карточка — «умный» компонент (знает про Redux, т.к. кнопка меняет корзину).
+  Блокировка `+` в корзине (D28) и в карточке (здесь) опирается на один и тот же `stock` —
+  поведение согласовано. `images?.[0] || ''` — защита от пустого массива.
+- **Адаптив:** `max-width: 799px`, `530px`, `385px` — перестройка от строки к колонке
+  (на узких экранах карточка становится вертикальной).
+
+## D37. ProductList — страница каталога
+
+- **Решение:** `ProductList` (`ProductList.tsx` + `ProductList.css`) — контейнер:
+  - данные — статический импорт `parts.json` (`products as Product[]`);
+  - локальное состояние: `filters` (`FilterParams`), `sortOrder`, `currentPage`;
+  - `processedProducts = useMemo(() => sortProducts(filterProducts(products, filters), sortOrder), [filters, sortOrder])`;
+  - пагинация: `ITEMS_PER_PAGE = 10`, `totalPages = Math.ceil(processed.length / 10)`,
+    `currentProducts = processed.slice(start, start + 10)`;
+  - смена фильтра/сортировки сбрасывает `currentPage` на 1 (`handleFilterChange` / `handleSortChange`);
+  - смена страницы — `window.scrollTo({ top: 0, behavior: 'smooth' })`;
+  - «Сбросить» — `filters = initialFilters`, `sortOrder = 'default'`, `currentPage = 1`;
+  - пустой результат — блок «По вашему запросу ничего не найдено» + кнопка «Сбросить фильтры»
+    (вместо `Pagination`).
+- **Обоснование:** `useMemo` — фильтрация/сортировка не пересчитываются без нужды;
+  сброс страницы на 1 при смене фильтра — чтобы не остаться на «странице 3 из 1» после
+  сужения выборки. `Pagination` — отдельный переиспользуемый компонент
+  (`components/pagination/Pagination`), принимает `currentPage`/`totalPages`/`onPageChange`.
+
+## Известные замечания (issues)
+
+- **`catalogFilters.tsx` / `catalogFilters.css`:** имя файла — `camelCase` (`catalogFilters`),
+  тогда как остальные компоненты — `PascalCase` (`Header.tsx`, `Cart.tsx`, `ProductCard.tsx`).
+  Стоит привести к единой конвенции (`CatalogFilters.tsx` / `CatalogFilters.css`) — либо
+  зафиксировать, что это осознанное исключение.
+- **`sortProducts` не покрыт тестами** — `default` (копия без сортировки), `asc`, `desc`.
+- **`ProductCard.tsx`:** `productDetails` — `value: product.stock` (число) в массиве с
+  преимущественно строками; React отрисует, но типизация `{ label: string; value: string }`
+  предпочтительнее (`String(product.stock)`).
+- **`ProductCard.tsx`:** `let buttonText = 'В корзину';` с каскадом `if/else` — можно
+  упростить до тернарного выражения или вынести в функцию `getButtonState(product, quantityInCart)`.
+- **`ProductList.tsx`:** `window.scrollTo` вызывается прямо в обработчике — ок для SPA, но
+  это «побочный эффект» вне React-модели; при желании — `useEffect` на `currentPage` или
+  оставить как есть (проще).
+- **`ProductList.tsx`:** `processedProducts.length === 0` — `totalPages = 0`, `Pagination`
+  не рендерится (условный рендер), — корректно.

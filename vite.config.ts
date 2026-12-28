@@ -38,5 +38,7 @@ export default defineConfig({
       },
       exclude: ['src/main.tsx', 'src/vite-env.d.ts', '**/*.config.*', '**/*.test.{ts,tsx}'],
     },
+    pool: 'threads',
+    maxWorkers: 2,
   },
 });

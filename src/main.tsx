@@ -13,6 +13,8 @@
  * ===================== /AI-COACH-RULES =====================
  */
 import { StrictMode } from 'react';
+import { Provider } from 'react-redux';
+import { store } from './store.ts';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
 
@@ -23,6 +25,8 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <App />
+    <Provider store={store}>
+      <App />
+    </Provider>
   </StrictMode>,
 );
